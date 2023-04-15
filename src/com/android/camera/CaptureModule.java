@@ -144,6 +144,7 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.HashSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -616,6 +617,7 @@ public class CaptureModule implements CameraModule, PhotoController,
     private boolean mIsVoiceTakePhote = false;
     private String mCropValue;
     private Uri mCurrentVideoUri;
+    private final Set<Uri> mUrisInvalid = new HashSet<>();
     private boolean mTempHoldVideoInVideoIntent = false;
     private boolean mCurrentSessionClosed = false;
     private ParcelFileDescriptor mVideoFileDescriptor;
@@ -832,7 +834,6 @@ public class CaptureModule implements CameraModule, PhotoController,
                 public void onMediaSaved(Uri uri) {
                     if (uri != null) {
                         mActivity.notifyNewMedia(uri);
-                        mCurrentVideoUri = uri;
                     }
                 }
             };
@@ -1996,6 +1997,7 @@ public class CaptureModule implements CameraModule, PhotoController,
                             initializePreviewConfiguration(id);
                             setDisplayOrientation();
                             updateFaceDetection();
+                            mFirstPreviewLoaded = false;
                             try {
                                 if (isBackCamera() && getCameraMode() == DUAL_MODE) {
                                     linkBayerMono(id);
@@ -2444,6 +2446,12 @@ public class CaptureModule implements CameraModule, PhotoController,
             }
             isFirstDefault = setUpLocalMode(i, characteristics, removeList,
                     isFirstDefault, cameraId);
+        }
+        if (mCurrentSceneMode == null) {
+            int index = mIntentMode == INTENT_MODE_VIDEO ?
+                    CameraMode.VIDEO.ordinal() : CameraMode.DEFAULT.ordinal();
+            mCurrentModeIndex =  mNextModeIndex = index;
+            mCurrentSceneMode = mSceneCameraIds.get(index);
         }
         for (int i = 0; i < removeList.length; i++) {
             if (!removeList[i]) {
@@ -4236,7 +4244,7 @@ public class CaptureModule implements CameraModule, PhotoController,
         if (mPaused) {
             return;
         }
-        Log.d(TAG, "openCamera " + id);
+        Log.d(TAG, " openCamera " + id);
         CameraManager manager;
         try {
             manager = (CameraManager) mActivity.getSystemService(Context.CAMERA_SERVICE);
@@ -4315,11 +4323,10 @@ public class CaptureModule implements CameraModule, PhotoController,
         if (mInitHeifWriter != null) {
             mInitHeifWriter.close();
         }
+        mUI.showPreviewCover();
         if(mIsCloseCamera) {
             closeCamera();
-            mUI.showPreviewCover();
-            mUI.hideSurfaceView();
-        }else{
+        } else {
             closeProcessors();
         }
         resetAudioMute();
@@ -4330,7 +4337,6 @@ public class CaptureModule implements CameraModule, PhotoController,
 
         mZoomValue = 1f;
         mUI.updateZoomSeekBar(1.0f);
-        mFirstPreviewLoaded = false;
         if (isExitCamera && mIsCloseCamera) {
             stopBackgroundThread();
         }
@@ -4345,14 +4351,23 @@ public class CaptureModule implements CameraModule, PhotoController,
         mJpegImageData = null;
     }
 
+    @Override
     public void onResumeBeforeSuper() {
+        onResumeBeforeSuper(false);
+    }
+
+    public void onResumeBeforeSuper(boolean resumeFromRestartAll) {
         // must change cameraId before "mPaused = false;"
         int facingOfIntentExtras = CameraUtil.getFacingOfIntentExtras(mActivity);
         Log.v(TAG, " onResumeBeforeSuper facingOfIntentExtras :" + facingOfIntentExtras +
                 ", FRONT_ID :" + FRONT_ID + ", mIntentMode :" + mIntentMode);
-        if (facingOfIntentExtras != -1 && (mIntentMode == INTENT_MODE_STILL_IMAGE_CAMERA  || mIntentMode == INTENT_MODE_CAPTURE)) {
+        if (facingOfIntentExtras != -1 && (mIntentMode == INTENT_MODE_STILL_IMAGE_CAMERA  || mIntentMode == INTENT_MODE_CAPTURE) &&
+            !resumeFromRestartAll) {
             if (facingOfIntentExtras == CameraUtil.FACING_FRONT) {
                 facingOfIntentExtras = FRONT_ID;
+                mSettingsManager.setValue(SettingsManager.KEY_FRONT_REAR_SWITCHER_VALUE, "front");
+            } else {
+                mSettingsManager.setValue(SettingsManager.KEY_FRONT_REAR_SWITCHER_VALUE, "rear");
             }
             mCurrentSceneMode.setSwithCameraId(facingOfIntentExtras);
         }
@@ -4367,7 +4382,7 @@ public class CaptureModule implements CameraModule, PhotoController,
             mState[i] = STATE_PREVIEW;
         }
         mLongshotActive = false;
-        if(mIsCloseCamera) {
+        if(!resumeFromRestartAll && !mUI.isPreviewReady()) {
             updatePreviewSurfaceReadyState(false);
         }
     }
@@ -5592,6 +5607,7 @@ public class CaptureModule implements CameraModule, PhotoController,
             mCurrentSession = cameraCaptureSession;
             mCaptureSession[cameraId] = cameraCaptureSession;
             updateFaceDetection();
+            mFirstPreviewLoaded = false;
             // Create slow motion request list
             List<CaptureRequest> slowMoRequests = null;
             try {
@@ -5903,7 +5919,12 @@ public class CaptureModule implements CameraModule, PhotoController,
         }
 
         if (!requestAudioFocus()) {
-            Log.w(TAG, "Audio focus request failed, recording failed");
+            mStartRecPending = false;
+            mIsRecordingVideo = false;
+            mIsPreviewingVideo = true;
+            Log.w(TAG, "Fail to request audio focus and could not start media recorder");
+            Toast.makeText(mActivity,"Could not start media recorder.\n " +
+                    "There may be calling in the background", Toast.LENGTH_LONG).show();
             return false;
         }
         try {
@@ -6310,13 +6331,15 @@ public class CaptureModule implements CameraModule, PhotoController,
                 }
             } else {
                 // is pause or stopRecord
+                // send endOfStream before stopRepeating in case of EIS V3 is enabled
+                try {
+                    mVideoRecordRequestBuilder.set(CaptureModule.recording_end_stream, (byte) 0x01);
+                } catch (IllegalArgumentException illegalArgumentException) {
+                    Log.w(TAG, "can not find vendor tag: org.quic.camera.recording.endOfStream");
+                }
+                Log.w(TAG, "sent org.quic.camera.recording.endOfStream");
                 if ((mMediaRecorderPausing || mStopRecPending) && (mCurrentSession != null)) {
                     mCurrentSession.stopRepeating();
-                    try {
-                        mVideoRecordRequestBuilder.set(CaptureModule.recording_end_stream, (byte) 0x01);
-                    } catch (IllegalArgumentException illegalArgumentException) {
-                        Log.w(TAG, "can not find vendor tag: org.quic.camera.recording.endOfStream");
-                    }
                     try {
                         if (mCurrentSession instanceof CameraConstrainedHighSpeedCaptureSession) {
                             List requestList = ((CameraConstrainedHighSpeedCaptureSession) mCurrentSession)
@@ -6427,10 +6450,14 @@ public class CaptureModule implements CameraModule, PhotoController,
         }
         mStopRecPending = true;
         boolean shouldAddToMediaStoreNow = false;
+
+        //send the EOS in advance
+        Log.d(TAG, "set eos before play record sound");
+        setEndOfStream(false, true);
+
         // Stop recording
         mUI.setSoundEffectsForRecording(true);
         checkAndPlayRecordSound(cameraId, false);
-        setEndOfStream(false, true);
         mFrameProcessor.setVideoOutputSurface(null);
         mFrameProcessor.onClose();
         if (mLiveShotInitHeifWriter != null) {
@@ -6462,7 +6489,10 @@ public class CaptureModule implements CameraModule, PhotoController,
             mMediaRecorder.reset();
         } catch (RuntimeException e) {
             Log.w(TAG, "MediaRecoder stop fail",  e);
-            if (mVideoFilename != null) deleteVideoFile(mVideoFilename);
+            if (mCurrentVideoUri != null) {
+                mContentResolver.delete(mCurrentVideoUri, null);
+                mCurrentVideoUri = null;
+            }
         }
         if (shouldAddToMediaStoreNow) {
             saveVideo();
@@ -6470,6 +6500,7 @@ public class CaptureModule implements CameraModule, PhotoController,
         keepScreenOnAwhile();
         // release media recorder
         releaseMediaRecorder();
+        resetAudioMute();
         releaseAudioFocus();
         mUI.showRecordingUI(false, false);
         mUI.enableShutter(true);
@@ -6550,7 +6581,7 @@ public class CaptureModule implements CameraModule, PhotoController,
         } else {
             path = Storage.DIRECTORY + '/' + filename;
         }
-        mCurrentVideoValues = new ContentValues(9);
+        mCurrentVideoValues = new ContentValues(13);
         mCurrentVideoValues.put(MediaStore.Video.Media.TITLE, title);
         mCurrentVideoValues.put(MediaStore.Video.Media.DISPLAY_NAME, filename);
         mCurrentVideoValues.put(MediaStore.Video.Media.DATE_TAKEN, dateTaken);
@@ -6564,34 +6595,42 @@ public class CaptureModule implements CameraModule, PhotoController,
             mCurrentVideoValues.put(MediaStore.Video.Media.LATITUDE, loc.getLatitude());
             mCurrentVideoValues.put(MediaStore.Video.Media.LONGITUDE, loc.getLongitude());
         }
+        if (ApiHelper.isAndroidROrHigher()) {
+            mCurrentVideoValues.put(MediaStore.Video.Media.IS_PENDING, 1);
+            mCurrentVideoValues.put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera");
+        }
         mVideoFilename = path;
         return path;
     }
 
     private void saveVideo() {
-        if (mVideoFileDescriptor == null) {
-            File origFile = new File(mVideoFilename);
-            if (!origFile.exists() || origFile.length() <= 0) {
-                Log.e(TAG, "Invalid file");
-                mCurrentVideoValues = null;
-                return;
-            }
-
+        if (mVideoFileDescriptor != null && mCurrentVideoUri != null) {
             long duration = 0L;
             MediaMetadataRetriever retriever = new MediaMetadataRetriever();
 
             try {
-                retriever.setDataSource(mVideoFilename);
-                duration = Long.valueOf(retriever.extractMetadata(
+                retriever.setDataSource(mVideoFileDescriptor.getFileDescriptor());
+                duration = Long.parseLong(retriever.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_DURATION));
             } catch (IllegalArgumentException e) {
                 Log.e(TAG, "cannot access the file");
+            } finally {
+                try {
+                    retriever.release();
+                } catch (Exception e) {
+                    // Ignore failures while cleaning up.
+                }
             }
-            retriever.release();
 
-            mActivity.getMediaSaveService().addVideo(mVideoFilename,
-                    duration, mCurrentVideoValues,
+            mCurrentVideoValues.put(MediaStore.Video.Media.DURATION, duration);
+            if (ApiHelper.isAndroidROrHigher()) {
+                mCurrentVideoValues.put(MediaStore.Video.Media.IS_PENDING, 0);
+            }
+            mActivity.getMediaSaveService().updateVideo(mCurrentVideoUri,
+                    mCurrentVideoValues,
                     mOnVideoSavedListener, mContentResolver);
+            Log.d(TAG, "remove invalid uri " + mCurrentVideoUri);
+            mUrisInvalid.remove(mCurrentVideoUri);
         }
         mCurrentVideoValues = null;
     }
@@ -6793,6 +6832,10 @@ public class CaptureModule implements CameraModule, PhotoController,
             mMediaRecorder.prepare();
         } catch (IOException e) {
             Log.e(TAG, "prepare failed for " + mVideoFilename, e);
+            if (mCurrentVideoUri != null) {
+                mContentResolver.delete(mCurrentVideoUri, null);
+                mCurrentVideoUri = null;
+            }
             releaseMediaRecorder();
             throw new IOException(e);
         }
@@ -6802,8 +6845,8 @@ public class CaptureModule implements CameraModule, PhotoController,
         if (mIntentMode == CaptureModule.INTENT_MODE_VIDEO && myExtras != null) {
             Uri saveUri = (Uri) myExtras.getParcelable(MediaStore.EXTRA_OUTPUT);
             if (saveUri != null) {
+                Log.v(TAG, "setMediaRecorderOutputFile, extra uri " + saveUri);
                 try {
-                    mCurrentVideoUri = saveUri;
                     mVideoFileDescriptor =
                             mContentResolver.openFileDescriptor(saveUri, "rw");
                     mCurrentVideoUri = saveUri;
@@ -6813,21 +6856,52 @@ public class CaptureModule implements CameraModule, PhotoController,
                 }
                 mMediaRecorder.setOutputFile(mVideoFileDescriptor.getFileDescriptor());
             } else {
-                String fileName = generateVideoFilename(mProfile.fileFormat);
-                Log.v(TAG, "New video filename: " + fileName);
-                mMediaRecorder.setOutputFile(fileName);
+                generateVideoOutputFile();
             }
         } else {
-            String fileName = generateVideoFilename(mProfile.fileFormat);
-            Log.v(TAG, "New video filename: " + fileName);
-            mMediaRecorder.setOutputFile(fileName);
+            generateVideoOutputFile();
+        }
+        if (mVideoFileDescriptor != null) {
+            mMediaRecorder.setOutputFile(mVideoFileDescriptor.getFileDescriptor());
+        } else {
+            File cacheDir = mActivity.getExternalCacheDir();
+            if (cacheDir != null) {
+                cacheDir.mkdirs();
+                String tmpFileName = cacheDir.getAbsolutePath() + "/tmp.mp4";
+                Log.d(TAG, "setOutputFile, tmp " + tmpFileName);
+                mMediaRecorder.setOutputFile(tmpFileName);
+            } else {
+                Log.e(TAG, "getExternalCacheDir return null");
+            }
+        }
+    }
+
+    private void generateVideoOutputFile() {
+        String fileName = generateVideoFilename(mProfile.fileFormat);
+        Uri videoTable = Storage.getVideoBaseUri();
+        Uri videoUri = mContentResolver.insert(videoTable, mCurrentVideoValues);
+        Log.i(TAG, "new Video filename: " + fileName + ", new video Uri: " + videoUri);
+        try {
+            mVideoFileDescriptor =
+                mContentResolver.openFileDescriptor(videoUri, "rw");
+            mCurrentVideoUri = videoUri;
+            Log.d(TAG, "add invalid uri " + mCurrentVideoUri);
+            mUrisInvalid.add(mCurrentVideoUri);
+        } catch (java.io.FileNotFoundException ex) {
+            // invalid uri
+            Log.d(TAG, "remove invalid uri " + mCurrentVideoUri);
+            mUrisInvalid.remove(mCurrentVideoUri);
+            mContentResolver.delete(videoUri, null, null);
+            mCurrentVideoUri = null;
+            Log.e(TAG, ex.toString());
         }
     }
 
     public void onVideoButtonClick() {
         if (PersistUtil.isTraceEnable())
             Trace.beginSection("onVideoButtonClick recording");
-        if (!isRecorderReady() || getCameraMode() == DUAL_MODE) return;
+        if (!isRecorderReady() || getCameraMode() == DUAL_MODE ||
+            (getCurrenCameraMode() != CameraMode.VIDEO && getCurrenCameraMode() != CameraMode.HFR)) return;
 
         if (!mIsRecordingVideo) {
             if (!startRecordingVideo(getMainCameraId())) {
@@ -8258,8 +8332,11 @@ public class CaptureModule implements CameraModule, PhotoController,
                 case SettingsManager.KEY_MONO_ONLY:
                 case SettingsManager.KEY_CLEARSIGHT:
                 case SettingsManager.KEY_MONO_PREVIEW:
-                case SettingsManager.KEY_FRONT_REAR_SWITCHER_VALUE:
                 case SettingsManager.KEY_FORCE_AUX:
+                    if (count == 0) restartAll();
+                    return;
+                case SettingsManager.KEY_FRONT_REAR_SWITCHER_VALUE:
+                    mCurrentSceneMode.setSwithCameraId(-1);
                     if (count == 0) restartAll();
                     return;
                 case SettingsManager.KEY_VIDEO_FLASH_MODE:
@@ -8424,7 +8501,10 @@ public class CaptureModule implements CameraModule, PhotoController,
 
     public void restartAll() {
         int nextCameraId = getNextScreneModeId(mNextModeIndex);
-        Log.d(TAG, "restart all CURRENT_ID :" + CURRENT_ID + " nextCameraId :" + nextCameraId);
+        Log.d(TAG, "restart all CURRENT_ID :" + CURRENT_ID + " nextCameraId :" + nextCameraId+",mpaused="+mPaused);
+        if(mPaused){
+            return;
+        }
         if(CURRENT_ID == nextCameraId && mCameraDevice[nextCameraId] != null){
             mIsCloseCamera = false;
         }else{
@@ -8436,12 +8516,9 @@ public class CaptureModule implements CameraModule, PhotoController,
             updateLockAFAEVisibility();
         }
         onPauseBeforeSuper();
-        if(!mIsCloseCamera){
-            mUI.showPreviewCover();
-        }
         onPauseAfterSuper(false);
         reinitSceneMode();
-        onResumeBeforeSuper();
+        onResumeBeforeSuper(true);
         onResumeAfterSuper(true);
         setRefocusLastTaken(false);
         mIsCloseCamera = true;
@@ -8800,6 +8877,7 @@ public class CaptureModule implements CameraModule, PhotoController,
 
     private void releaseMediaRecorder() {
         Log.v(TAG, "Releasing media recorder.");
+        deleteInvalidUri();
         cleanupEmptyFile();
         if (mMediaRecorder != null) {
             try{
@@ -8813,13 +8891,26 @@ public class CaptureModule implements CameraModule, PhotoController,
     }
 
     private void cleanupEmptyFile() {
-        if (mVideoFilename != null) {
-            File f = new File(mVideoFilename);
-            if (f.length() == 0 && f.delete()) {
-                Log.v(TAG, "Empty video file deleted: " + mVideoFilename);
-                mVideoFilename = null;
+        if (mVideoFileDescriptor != null) {
+            try {
+                mVideoFileDescriptor.close();
+            } catch (IOException e) {
+                e.printStackTrace();
+            }
+            mVideoFileDescriptor = null;
+        }
+    }
+
+    private void deleteInvalidUri() {
+        for (Uri uri : mUrisInvalid) {
+            if (uri != null) {
+                try {
+                    Log.d(TAG, "deleteInvalidUri " + uri);
+                    mContentResolver.delete(uri, null);
+                } catch (Exception ex) {}
             }
         }
+        mUrisInvalid.clear();
     }
 
     private void showToast(String tips) {
@@ -9026,8 +9117,6 @@ public class CaptureModule implements CameraModule, PhotoController,
             restartAll();
         }
         updateZoomSeekBarVisible();
-        mUI.updateZoomSeekBar(1.0f);
-        updateZoom();
         return 1;
     }
 
